@@ -20,6 +20,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     NativeToolSearchCallPart,
     NativeToolSearchReturnPart,
@@ -1666,6 +1667,123 @@ def test_announcement_part_respects_inline_system_prompt_support(supports_inline
     else:
         assert isinstance(part, UserPromptPart)
         assert part.content == f'<system>{expected}</system>'
+
+
+@pytest.mark.parametrize('supports_inline_system_prompts', [True, False])
+@pytest.mark.parametrize(
+    'opening',
+    [
+        pytest.param(
+            [ToolAvailabilityDeltaPart(tools_added=['revealed_tool']), UserPromptPart(content='go')],
+            id='delta-opens-history',
+        ),
+        pytest.param(
+            [
+                SystemPromptPart(content='You are a helpful assistant.'),
+                ToolAvailabilityDeltaPart(tools_added=['revealed_tool']),
+                UserPromptPart(content='go'),
+            ],
+            id='standing-then-delta',
+        ),
+    ],
+)
+def test_first_position_delta_is_not_the_standing_system_prompt(
+    supports_inline_system_prompts: bool, opening: list[ModelRequestPart]
+) -> None:
+    """A first-position availability delta stays in conversation; it does not become standing.
+
+    The standing count is the authored opening `SystemPromptPart` run. A `ToolAvailabilityDeltaPart`
+    is not one of those, so the announcement takes the same in-conversation branch it would in any
+    later position — wrapping to `<system>`-tagged user text when the profile has no inline system
+    role. This is a unit test because the cassette matchers are not sensitive to `system_instruction`,
+    and the defect is the hoist itself rather than a provider response.
+    """
+    model = FunctionModel(
+        lambda _messages, _info: ModelResponse(parts=[TextPart(content='unused')]),
+        profile=ModelProfile(supports_inline_system_prompts=supports_inline_system_prompts),
+    )
+    tool = ToolDefinition(name='revealed_tool', defer_loading=True)
+    prepared = model.prepare_messages(
+        [ModelRequest(parts=opening)],
+        ModelRequestParameters(function_tools=[tool], revealed_tool_names={tool.name}),
+    )
+
+    assert len(prepared) == 1
+    parts = prepared[0].parts
+    expected = TOOL_AVAILABILITY_ANNOUNCEMENT.format(names='`revealed_tool`')
+    authored_standing = [part.content for part in opening if isinstance(part, SystemPromptPart)]
+    if authored_standing:
+        standing = parts[0]
+        assert isinstance(standing, SystemPromptPart)
+        assert standing.content == authored_standing[0]
+        announcement = parts[1]
+    else:
+        announcement = parts[0]
+    if supports_inline_system_prompts:
+        assert isinstance(announcement, SystemPromptPart)
+        assert announcement.content == expected
+    else:
+        assert isinstance(announcement, UserPromptPart)
+        assert announcement.content == f'<system>{expected}</system>'
+    user_prompt = parts[-1]
+    assert isinstance(user_prompt, UserPromptPart)
+    assert user_prompt.content == 'go'
+
+
+async def test_first_position_delta_stays_in_conversation_on_google() -> None:
+    """Google hoists every leftover `SystemPromptPart` into `system_instruction`.
+
+    A first-position `ToolAvailabilityDeltaPart` used to survive wrapping and become the run's
+    standing system prompt, then disappear from the conversation — rewriting the first cache
+    section on the turn the delta appears and again on later turns that no longer carry it as
+    standing. The announcement must stay in `contents` for that turn only.
+
+    This is the issue #7899 repro, captured at the adapter render rather than on the wire: the
+    cassette matchers ignore `system_instruction`, so a VCR test would not catch the hoist.
+    """
+    model = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='x'))
+    params = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='weather', parameters_json_schema={'type': 'object'}, defer_loading=True)]
+    )
+    announcement = '<system>The following tool(s) are now available: `weather`</system>'
+
+    delta_only = model.prepare_messages(
+        [ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['weather']), UserPromptPart(content='go')])],
+        params,
+    )
+    system_instruction, contents = await model._map_messages(delta_only, params)  # pyright: ignore[reportPrivateUsage]
+    assert system_instruction is None
+    assert contents == [{'role': 'user', 'parts': [{'text': announcement}, {'text': 'go'}]}]
+
+    authored_standing: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart(content='You are a helpful assistant.'),
+                ToolAvailabilityDeltaPart(tools_added=['weather']),
+                UserPromptPart(content='go'),
+            ]
+        )
+    ]
+    standing_then_delta = model.prepare_messages(authored_standing, params)
+    system_instruction, contents = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        standing_then_delta, params
+    )
+    assert system_instruction == {'role': 'user', 'parts': [{'text': 'You are a helpful assistant.'}]}
+    assert contents == [{'role': 'user', 'parts': [{'text': announcement}, {'text': 'go'}]}]
+
+    later = [
+        *authored_standing,
+        ModelResponse(parts=[TextPart(content='ok')]),
+        ModelRequest(parts=[UserPromptPart(content='again')]),
+    ]
+    later_prepared = model.prepare_messages(later, params)
+    later_system, later_contents = await model._map_messages(later_prepared, params)  # pyright: ignore[reportPrivateUsage]
+    assert later_system == system_instruction
+    assert later_contents == [
+        {'role': 'user', 'parts': [{'text': announcement}, {'text': 'go'}]},
+        {'role': 'model', 'parts': [{'text': 'ok'}]},
+        {'role': 'user', 'parts': [{'text': 'again'}]},
+    ]
 
 
 def test_announcements_render_after_sibling_tool_returns() -> None:

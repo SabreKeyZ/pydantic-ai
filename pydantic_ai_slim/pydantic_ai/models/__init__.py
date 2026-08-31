@@ -755,6 +755,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         supports_native_tool_search = ToolSearchTool in self.profile.get(
             'supported_native_tools', SUPPORTED_NATIVE_TOOLS
         )
+        # Authored standing-prompt length of the first request announcement rendering will keep.
+        # `_wrap_non_leading_system_prompts` must use this rather than recounting on the rendered
+        # parts: a first-position `ToolAvailabilityDeltaPart` becomes a `SystemPromptPart`, and
+        # counting that rendered part as standing hoists a one-turn announcement into the
+        # provider's top-level system field for the rest of the run.
+        leading_standing_prompt_count: int | None = None
         if delta_parts and not supports_tool_addition:
             # `None` means "no definitions to validate against, render as recorded": the bare
             # `prepare_messages(messages)` form has no parameters, and filtering everything there
@@ -790,7 +796,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             if self._hides_deferred_schemas(model_request_parameters):
                 messages = _synthesize_tool_availability_delta_messages(messages, deferred_tool_names)
             else:
-                messages = _announce_tool_availability_delta_messages(messages, deferred_tool_names)
+                messages, leading_standing_prompt_count = _announce_tool_availability_delta_messages(
+                    messages, deferred_tool_names
+                )
 
         from .._tool_search import synthesize_local_tool_search_messages
 
@@ -798,7 +806,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         messages = synthesize_local_tool_search_messages(messages, target_provider_name=target_provider_name)
 
         if not self.profile.get('supports_inline_system_prompts', False):
-            messages = _wrap_non_leading_system_prompts(messages)
+            messages = _wrap_non_leading_system_prompts(
+                messages, leading_standing_prompt_count=leading_standing_prompt_count
+            )
 
         return messages
 
@@ -2179,12 +2189,21 @@ def _standing_prompt_request(prefix: list[ModelMessage], *, include_system_parts
     return [ModelRequest(parts=list(opening), instructions=instructions)]
 
 
-def _wrap_non_leading_system_prompts(messages: list[ModelMessage]) -> list[ModelMessage]:
+def _wrap_non_leading_system_prompts(
+    messages: list[ModelMessage],
+    *,
+    leading_standing_prompt_count: int | None = None,
+) -> list[ModelMessage]:
     """Wrap mid-conversation `SystemPromptPart`s as `<system>`-tagged `UserPromptPart`s.
 
     The run's standing system prompt is left alone; the provider's `_map_messages` hoists it. Which
     parts those are is `_standing_system_prompt_count`'s
     question, and it is not simply "everything in the first request".
+
+    `leading_standing_prompt_count` is the authored opening-`SystemPromptPart` count of the first
+    request that will be sent, captured before announcement rendering replaces a
+    `ToolAvailabilityDeltaPart` with a `SystemPromptPart`. Recounting on the rendered parts would
+    treat a first-position availability announcement as standing and hoist it.
 
     Returns the original list when nothing changed so the identity check in `_make_request` can skip the
     redundant `_clean_message_history` pass.
@@ -2199,7 +2218,14 @@ def _wrap_non_leading_system_prompts(messages: list[ModelMessage]) -> list[Model
     new_messages: list[ModelMessage] = list(messages[:first_request_idx])
     changed = False
     for offset, msg in enumerate(messages[first_request_idx:]):
-        start = _standing_system_prompt_count(msg) if offset == 0 and isinstance(msg, ModelRequest) else 0
+        if offset == 0 and isinstance(msg, ModelRequest):
+            start = (
+                leading_standing_prompt_count
+                if leading_standing_prompt_count is not None
+                else _standing_system_prompt_count(msg)
+            )
+        else:
+            start = 0
         if isinstance(msg, ModelRequest) and any(isinstance(p, SystemPromptPart) for p in msg.parts[start:]):
             new_parts = [
                 UserPromptPart(content=f'<system>{part.content}</system>', timestamp=part.timestamp)
@@ -2391,7 +2417,7 @@ def _replace_tool_search_exchanges_with_deltas(
 
 def _announce_tool_availability_delta_messages(
     messages: list[ModelMessage], deferred_tool_names: set[str] | None
-) -> list[ModelMessage]:
+) -> tuple[list[ModelMessage], int | None]:
     """Render tool availability changes as a mid-conversation system instruction.
 
     Providers with a native way to say "these tools just appeared" get it rendered natively. The rest
@@ -2414,18 +2440,24 @@ def _announce_tool_availability_delta_messages(
     operator authority the statement deserves; elsewhere `_wrap_non_leading_system_prompts` — which
     runs after this — degrades it to `<system>`-tagged user text. Either way it's append-only, so the
     cached prefix ahead of it survives.
+
+    Returns the rewritten history and, when anything changed, the authored standing-prompt count of
+    the first request that was kept. `_wrap_non_leading_system_prompts` needs that count: a
+    first-position `ToolAvailabilityDeltaPart` is not a `SystemPromptPart`, so the leading run
+    breaks at it and the announcement takes the in-conversation branch. Counting the rendered
+    replacement would hoist a one-turn statement into the standing system field.
     """
-    # If truncation promotes a never-sent delta request to first position, its announcement may
-    # hoist with the standing prompt. All parts still precede the same assistant response, and the
-    # rendering is deterministic; no finer positional fidelity is required within one request.
     transformed: list[ModelMessage] = []
     changed = False
     is_first_kept_request = True
+    first_kept_standing_count: int | None = None
     for message in messages:
         if not isinstance(message, ModelRequest):
             transformed.append(message)
             continue
         if not any(isinstance(part, ToolAvailabilityDeltaPart) for part in message.parts):
+            if is_first_kept_request:
+                first_kept_standing_count = _standing_system_prompt_count(message)
             transformed.append(message)
             is_first_kept_request = False
             continue
@@ -2451,15 +2483,17 @@ def _announce_tool_availability_delta_messages(
             # so the announcements sort to the back. One exception: system prompts opening the
             # history's first request are the agent's standing prompt, which the adapters lift into
             # the provider's dedicated system field based on exactly this position, so they stay at
-            # the front.
-            request = replace(message, parts=replacement_parts)
-            keep = _standing_system_prompt_count(request) if is_first_kept_request else 0
+            # the front. Count those on the authored request: a leading availability delta is not
+            # one of them, even though it renders as a `SystemPromptPart`.
+            keep = _standing_system_prompt_count(message) if is_first_kept_request else 0
+            if is_first_kept_request:
+                first_kept_standing_count = keep
             head, tail = replacement_parts[:keep], replacement_parts[keep:]
             tail.sort(key=_tool_results_first_sort_key)
-            transformed.append(replace(request, parts=[*head, *tail]))
+            transformed.append(replace(message, parts=[*head, *tail]))
             is_first_kept_request = False
 
-    return transformed if changed else messages
+    return (transformed if changed else messages), first_kept_standing_count if changed else None
 
 
 def _synthesize_tool_availability_delta_messages(
