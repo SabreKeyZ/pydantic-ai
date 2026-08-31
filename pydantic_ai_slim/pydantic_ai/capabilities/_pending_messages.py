@@ -10,7 +10,7 @@ from pydantic_ai._utils import fill_run_metadata
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import DeferredToolRequests, RunContext
 from pydantic_graph import End
 
 if TYPE_CHECKING:
@@ -119,6 +119,11 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
     ) -> _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]]:
         """Drain remaining `'asap'` and `'when_idle'` messages if the agent would terminate.
 
+        A [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] end is a pause,
+        not a final answer — return it unchanged so approval / external-tool calls stay
+        pending for the caller. Draining here would start another model turn and leave
+        those calls unanswered in history.
+
         If the run is about to end, drain `'asap'` messages first (anything that arrived
         after the most recent `before_model_request` and would otherwise be lost), then
         `'when_idle'` messages. Each priority is appended independently so the history
@@ -133,7 +138,7 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
         [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] per drained
         [`enqueue`][pydantic_ai.tools.RunContext.enqueue] call, in enqueue order.
         """
-        if not isinstance(result, End):
+        if not isinstance(result, End) or isinstance(result.data.output, DeferredToolRequests):
             return result
 
         assert ctx.pending_messages is not None, 'drain runs during an agent run, which always has a queue'

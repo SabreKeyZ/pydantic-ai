@@ -51,6 +51,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.result import AgentStream
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
+from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_graph import End
 
@@ -697,6 +698,90 @@ async def test_enqueue_when_idle_redirects_after_output_tool_end():
                     ToolReturnPart(
                         tool_name='final_result',
                         content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+
+
+async def test_enqueue_does_not_discard_deferred_tool_requests_pause():
+    """A pending message must not discard a `DeferredToolRequests` pause.
+
+    Regression for https://github.com/pydantic/pydantic-ai/issues/7537: when a tool
+    `enqueue`s in the same turn as a `requires_approval=True` tool,
+    `PendingMessageDrainCapability.after_node_run` used to treat
+    `End(DeferredToolRequests)` like a normal final answer, drain the queue, and
+    start another model turn. The caller never saw the pause and the approval call
+    was left unanswered in history.
+
+    Not a VCR test: the defect is an internal graph-end redirect, reproduced with
+    `FunctionModel` so the second model turn is only reachable if the pause is discarded.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name='notify', args='{}'),
+                    ToolCallPart(tool_name='delete_everything', args='{}'),
+                ],
+                usage=RequestUsage(input_tokens=10, output_tokens=5),
+            )
+        # Only reachable if the run did not pause for approval.
+        return ModelResponse(
+            parts=[TextPart(content='kept going without approval')],
+            usage=RequestUsage(input_tokens=10, output_tokens=5),
+        )
+
+    agent = Agent(FunctionModel(model_fn), output_type=[str, DeferredToolRequests])
+
+    @agent.tool
+    def notify(ctx: RunContext[object]) -> str:
+        ctx.enqueue('heads up: maintenance window tonight')
+        return 'noted'
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_everything() -> str:
+        return 'deleted'
+
+    result = await agent.run('go')
+    assert result.output == snapshot(
+        DeferredToolRequests(
+            approvals=[
+                ToolCallPart(tool_name='delete_everything', args='{}', tool_call_id=IsStr()),
+            ]
+        )
+    )
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='go', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name='notify', args='{}', tool_call_id=IsStr()),
+                    ToolCallPart(tool_name='delete_everything', args='{}', tool_call_id=IsStr()),
+                ],
+                usage=RequestUsage(input_tokens=10, output_tokens=5),
+                model_name='function:model_fn:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='notify',
+                        content='noted',
                         tool_call_id=IsStr(),
                         timestamp=IsDatetime(),
                     )
